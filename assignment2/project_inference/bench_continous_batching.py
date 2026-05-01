@@ -300,7 +300,7 @@ def run_static_batching(model, cfg, requests, batch_size=4, verbose=True):
         batch_done = time.perf_counter()
         batch_lat = batch_done - batch_admit
         latencies.append({
-            "request_id": requests[b * batch_size : (b + 1) * batch_id],
+            "request_id": requests[b * batch_size : (b + 1) * batch_size],
             "latency_s": batch_done - wall_start,
             "prompt_len": max(r["prompt_len"] for r in requests[b * batch_size : (b + 1) * batch_size]),
         })
