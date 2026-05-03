@@ -252,45 +252,38 @@ def run_static_batching(model, cfg, requests, batch_size=4, verbose=True):
     wall_start = time.perf_counter()
 
     for b in batches:
-        ### 1. TODO ###
-        # select the next batch of requests from requests. Ensure that the 
-        # the b-th batch has batch_size requests. If the last batch is short,
-        # replicate the last request until len(batch) == batch_size.
-        batch = None # TODO: Complete this 
+        ### 1. ###
+        batch = requests[b * batch_size : (b + 1) * batch_size]
+        while len(batch) < batch_size:
+            batch = batch + [batch[-1]]
 
         batch_admit = time.perf_counter()
-        ### 2. TODO ###
-        # determine the number of decode steps required to complete the longest 
-        # request in the batch 
-        decode_steps = None # TODO: Complete this 
+        ### 2. ###
+        decode_steps = max(r["decode_len"] for r in batch)
 
-        ### 3. TODO ###
-        # Create a batch by paddign requests to the same length.
-        # Use _make_batch to create the batch.
-        input_ids, segment_ids = None # TODO: Complete this 
+        ### 3. ###
+        input_ids, segment_ids = _make_batch(batch, pad_id)
 
-        ### 4. TODO ###
-        # Run prefill and decode on the batch 
-
+        ### 4. ###
         with jax.set_mesh(cfg.mesh):
             t0 = time.perf_counter()
 
-            ## 5. TODO ###
-            # Run prefill on the batch 
-            last_token, cache = None # TODO: Complete this to run prefill 
+            ## 5. ##
+            last_token, cache = _prefill(
+                model, input_ids, segment_ids, static_cache_template, head_dim, pad_id=pad_id
+            )
 
             jax.block_until_ready(last_token)
             t_prefill += time.perf_counter() - t0
 
             t0 = time.perf_counter()
-            ## 6. TODO ###
-            # Run decode on the batch 
-            generated, _ = None # TODO: Complete this to run decode 
+            ## 6. ##
+            generated, _ = _decode_loop(
+                model, last_token, cache, head_dim, decode_steps=decode_steps
+            )
 
             jax.block_until_ready(generated)
             t_decode += time.perf_counter() - t0
-
-        raise NotImplementedError("Implement the continuous batching while-loop (Part 2).")
 
         # Collect per-request token sequences (trim to each request's own decode_len).
         gen_np = np.array(generated)
@@ -476,32 +469,29 @@ def run_continuous_batching(model, cfg, requests, num_slots=4, num_decode_steps=
     t_wall_ref = time.perf_counter()   # snapshot at loop entry for cumulative prints
 
     while any(slot_active):
-        ### 1. TODO ###
-        # Build the batch input consisting of the last tokens of all 
-        # active slots (requests).
-        batch_last_tokens = None # Complete this 
+        ### 1. ###
+        batch_last_tokens = jnp.concatenate(slot_last_token, axis=0)  # (num_slots, 1)
 
-        ### 2. TODO ###
-        # Run decode on the batch 
+        ### 2. ###
         with jax.set_mesh(cfg.mesh):
-            generated, shared_cache = None # Complete this to run decode 
+            generated, shared_cache = _decode_loop(
+                model, batch_last_tokens, shared_cache, head_dim, decode_steps=num_decode_steps
+            )
 
         last_generated = generated
-        gen_np = np.array(generated)
+        gen_np = np.array(generated)  # (num_decode_steps, num_slots)
 
-        ### 3. TODO ###
-        # Update the slot_token_log for each active slot.
+        ### 3. ###
         for s in range(num_slots):
             if not slot_active[s]:
                 continue
-            
-            slot_gen_count[s] = None # TODO: Complete this 
-            slot_last_token[s] = None # TODO: Complete this 
-            total_tokens = None # TODO: Complete this 
-            slot_token_log[s] = None # TODO: Complete this 
 
-            # determine whether request has finished 
-            request_finished = None # TODO: Complete this 
+            slot_gen_count[s] = slot_gen_count[s] + num_decode_steps
+            slot_last_token[s] = generated[-1:, s:s+1]  # (1, 1) last token for this slot
+            total_tokens = total_tokens + num_decode_steps
+            slot_token_log[s] = slot_token_log[s] + gen_np[:, s].tolist()
+
+            request_finished = slot_gen_count[s] >= slot_max_gen[s]
             if request_finished:
                 t_now = time.perf_counter()
                 t_decode += t_now - slot_decode_start[s]
@@ -516,14 +506,12 @@ def run_continuous_batching(model, cfg, requests, num_slots=4, num_decode_steps=
                     slot_token_log[s][:slot_max_gen[s]]
                 )
 
-                slot_token_log[s] = None # TODO: Complete this 
-                slot_active[s] = None # TODO: Complete this 
-                n_rounds = None # TODO: Complete this 
+                slot_token_log[s] = []
+                slot_active[s] = False
+                n_rounds = n_rounds + 1
 
-                # Since we have retired a request from this slot
-                # Admit a new request from the pending queue
                 if pending:
-                    pass # TODO: Complete this to admit a new request from the pending queue
+                    admit_request(s, pending.popleft())
 
         # Cumulative progress line 
         elapsed_ms = (time.perf_counter() - t_wall_ref) * 1000
@@ -536,8 +524,6 @@ def run_continuous_batching(model, cfg, requests, num_slots=4, num_decode_steps=
                   f"retired={n_rounds}  "
                   f"pending={len(pending)}")
         round_num += 1
-
-    raise NotImplementedError("Implement the continuous batching while-loop (Part 2).")
 
     # Single sync — wait for all device work before recording end time.
     jax.config.update("jax_log_compiles", False)  # stop logging after CB
